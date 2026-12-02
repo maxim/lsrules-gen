@@ -1,6 +1,6 @@
 # Little Snitch rules generators
 
-This repo auto-generates `.lsrules` for Little Snitch and publishes them as Github Gists daily. You can subscribe to these gist files in Little Snitch. Just add the raw gist urls listed below as subscriptions to your Little Snitch.
+This repo auto-generates `.lsrules` for Little Snitch and publishes them as GitHub Gists. It checks for updates daily and posts a new gist revision only when the rules change. You can subscribe to these gist files in Little Snitch. Just add the raw gist urls listed below as subscriptions to your Little Snitch.
 
 List of generated rule files
 

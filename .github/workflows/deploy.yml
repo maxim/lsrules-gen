@@ -4,26 +4,44 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '0 0 * * *' # daily at midnight
+    - cron: '17 0 * * *' # daily, off the busy top of the hour
   workflow_dispatch:
+
+permissions:
+  actions: write # for the keepalive step
+  contents: read
 
 jobs:
   deploy-rules:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Create build dir
         run: mkdir -p build
       - name: Generate msteams.lsrules
         run: "./gen-msteams > build/msteams.lsrules"
-      - name: Check the time
-        id: time
-        run: echo "now=$(date --rfc-3339=seconds)" >> $GITHUB_OUTPUT
-      - name: Publish msteams.lsrules
-        uses: popsiclestick/gist-sync-action@v1.2.0
-        with:
-          auth: ${{ secrets.GIST_TOKEN }}
-          gist_url: https://gist.github.com/maxim/885e395b7d6cd2991790c0f3167326ee
-          gist_title: msteams.lsrules
-          gist_description: Little Snitch rules for Microsoft Teams, updated at ${{ steps.time.outputs.now }}.
-          github_file: ./build/msteams.lsrules
+      - name: Publish msteams.lsrules if changed
+        env:
+          GH_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: 885e395b7d6cd2991790c0f3167326ee
+          FILE: msteams.lsrules
+        run: |
+          set -o pipefail
+          gh api "gists/$GIST_ID" | jq -j --arg file "$FILE" '.files[$file].content' > build/current
+          if cmp -s build/current "build/$FILE"; then
+            echo "No changes, skipping publish."
+            exit 0
+          fi
+          jq -n \
+            --rawfile content "build/$FILE" \
+            --arg file "$FILE" \
+            --arg desc "Little Snitch rules for Microsoft Teams, updated at $(date --rfc-3339=seconds)." \
+            '{description: $desc, files: {($file): {content: $content}}}' |
+            gh api -X PATCH "gists/$GIST_ID" --input - > /dev/null
+
+      # GitHub disables scheduled workflows after 60 days without repo
+      # activity. Re-enabling an active workflow resets that timer.
+      - name: Keep schedule alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/enable"
