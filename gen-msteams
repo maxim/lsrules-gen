@@ -8,22 +8,48 @@ require 'ipaddr'
 # Any GUID is okay, but splitting them to separate use cases.
 PULL_GUID = 'f11f029f-a2d4-4b75-92cd-2df8a9549b65'
 DESC_GUID = 'b794baa0-662f-4592-b4f0-46ab3284b612'
-PROCESS = '/Applications/Microsoft Teams.app/Contents/MacOS/MSTeams'
+
+# Every executable Microsoft signs inside the Teams bundle. Little Snitch
+# doesn't document which of them it attributes to MSTeams and which it
+# shows as separate processes, so each gets the full ruleset. Code IDs,
+# unlike paths, keep matching after updates (the WebView helpers' paths
+# embed the Edge version) and when Teams lives outside /Applications.
+TEAM_ID = 'UBF8T346G9'
+PROCESSES = %w[
+  com.microsoft.teams2
+  com.microsoft.teams2.agent
+  com.microsoft.teams2.helper
+  com.microsoft.teams2.modulehost
+  com.microsoft.teams2.notificationcenter
+  com.microsoft.teams2.notificationcenter2
+  com.microsoft.teams2.respawn
+  com.microsoft.teams2.teamsswitcher
+  com.microsoft.teams2.widgetextension
+  com.microsoft.vcxpc
+  msedgewebview2_crashpad_handler
+].map { |id| "identifier.#{TEAM_ID}/#{id}" }
 
 def endpoint(guid = SecureRandom.uuid)
   'https://endpoints.office.com/endpoints/worldwide' \
   "?clientrequestid=#{guid}&ServiceAreas=Skype"
 end
 
-def ports_to_ranges(ports)
+def parse_ports(ports)
+  list = ports.split(',').flat_map { |port|
+    match = port.strip.match(/\A(\d+)(?:-(\d+))?\z/)
+    first = match && match[1].to_i
+    last  = match && (match[2] || match[1]).to_i
+    abort "Bad port: #{port.inspect}" unless match && 1 <= first && first <= last && last <= 65_535
+
+    (first..last).to_a
+  }
+  abort "No ports in #{ports.inspect}" if list.empty?
+
+  list.uniq.sort
+end
+
+def format_ports(ports)
   ports
-    .split(',')
-    .flat_map { |port|
-      abort "Bad port: #{port.inspect}" unless port.strip =~ /\A(\d+)(?:-(\d+))?\z/
-      ($1.to_i..($2 || $1).to_i).to_a
-    }
-    .uniq
-    .sort
     .chunk_while { |a, b| a.succ == b }
     .map { |h, *t| [h, t.last].compact.join('-') }
     .join(',')
@@ -31,78 +57,123 @@ end
 
 def ips_to_ranges(ip_strings)
   ip_strings
-    .map { |ip_string|
-      ip_range = IPAddr.new(ip_string).to_range
-      a = ip_range.begin.to_s
-      b = ip_range.end.to_s
+    .map { |ip_string| IPAddr.new(ip_string).to_range }
+    .sort_by { |range| [range.begin.family, range.begin.to_i, range.end.to_i] }
+    .map { |range|
+      a = range.begin.to_s
+      b = range.end.to_s
       a == b ? a : "#{a}-#{b}"
     }
     .join(',')
 end
 
+# Little Snitch matches a domain along with all its subdomains, so
+# "*.office.com" becomes "office.com". It has no wildcards within a label,
+# so "*cdn.onenote.net" becomes the narrower "cdn.onenote.net".
 def get_domains(urls)
   urls
-    .select { |v| v.start_with?('*') }
-    .map { |d| d.start_with?('*.') ? d[2..-1] : d[1..-1] }
+    .select { |url| url.start_with?('*') }
+    .map { |url| url.delete_prefix('*').delete_prefix('.') }
 end
 
-def get_hosts(urls, domains = get_domains(urls))
-  urls.reject { |v| v.start_with?('*') } - domains
+def get_hosts(urls)
+  urls.reject { |url| url.start_with?('*') } - get_domains(urls)
+end
+
+# Splits an endpoint set into one destination list per kind and protocol,
+# since a Little Snitch rule allows only one of each.
+def extract_dests(msrule)
+  urls = (msrule['urls'] || []).map(&:downcase)
+  values_by_kind = {
+    'remote-addresses' => msrule['ips'] || [],
+    'remote-hosts'     => get_hosts(urls).sort,
+    'remote-domains'   => get_domains(urls).sort
+  }
+
+  %w[tcp udp].flat_map { |protocol|
+    ports = msrule["#{protocol}Ports"]
+    next [] unless ports
+
+    values_by_kind.filter_map { |kind, values|
+      next if values.empty?
+
+      {
+        msrule:   msrule,
+        kind:     kind,
+        protocol: protocol,
+        ports:    parse_ports(ports),
+        values:   values
+      }
+    }
+  }
+end
+
+# Drops hosts and subdomains that a broader domain already allows on the
+# same protocol and ports. A required set only defers to other required
+# sets, so nothing required ends up allowed solely under an optional label.
+def drop_covered(dests)
+  domain_dests = dests.select { |dest| dest[:kind] == 'remote-domains' }
+
+  dests.filter_map { |dest|
+    next dest if dest[:kind] == 'remote-addresses'
+
+    covers = domain_dests.select { |cover|
+      cover[:protocol] == dest[:protocol] &&
+        (dest[:ports] - cover[:ports]).empty? &&
+        (cover[:msrule]['required'] || !dest[:msrule]['required'])
+    }
+
+    values = dest[:values].reject { |name|
+      covers.any? { |cover|
+        cover[:values].any? { |domain|
+          name.end_with?(".#{domain}") ||
+            (dest[:kind] == 'remote-hosts' && name == domain)
+        }
+      }
+    }
+
+    dest.merge(values: values) if values.any?
+  }
+end
+
+def notes(msrule)
+  status = msrule['required'] ? 'required' : 'optional'
+  label  = "Microsoft endpoint set #{msrule['id']} " \
+           "(#{msrule['serviceAreaDisplayName']}, #{status})"
+  [label, msrule['notes']].compact.join(': ')
+end
+
+def to_lsrules(dest)
+  remote =
+    if dest[:kind] == 'remote-addresses'
+      ips_to_ranges(dest[:values])
+    else
+      dest[:values]
+    end
+
+  PROCESSES.map { |process|
+    {
+      'action'    => 'allow',
+      'notes'     => notes(dest[:msrule]),
+      'process'   => process,
+      dest[:kind] => remote,
+      'ports'     => format_ports(dest[:ports]),
+      'protocol'  => dest[:protocol]
+    }
+  }
 end
 
 msrules = JSON.parse(URI.open(endpoint(PULL_GUID)).read)
-
-def extract_lsrules(msrule)
-  lsrule = {
-    'action'  => 'allow',
-    'notes'   => msrule['notes'],
-    'process' => PROCESS
-  }.compact
-
-  lsrules = []
-
-  %w[ips hosts domains].product(%w[tcp udp]).each do |dest_type, protocol|
-    case dest_type
-    when 'ips'
-      next unless ['ips', "#{protocol}Ports"].all? { |k| msrule.key?(k) }
-      next if msrule['ips'].none?
-
-      lsrules << lsrule.merge(
-        'remote-addresses' => ips_to_ranges(msrule['ips']),
-        'ports'            => ports_to_ranges(msrule["#{protocol}Ports"]),
-        'protocol'         => protocol
-      )
-    when 'hosts'
-      next unless ['urls', "#{protocol}Ports"].all? { |k| msrule.key?(k) }
-      hosts = get_hosts(msrule['urls'])
-      next if hosts.none?
-
-      lsrules << lsrule.merge(
-        'remote-hosts'   => hosts,
-        'ports'          => ports_to_ranges(msrule["#{protocol}Ports"]),
-        'protocol'       => protocol
-      )
-    when 'domains'
-      next unless ['urls', "#{protocol}Ports"].all? { |k| msrule.key?(k) }
-      domains = get_domains(msrule['urls'])
-      next if domains.none?
-
-      lsrules << lsrule.merge(
-        'remote-domains' => domains,
-        'ports'          => ports_to_ranges(msrule["#{protocol}Ports"]),
-        'protocol'       => protocol
-      )
-    end
-  end
-
-  lsrules
-end
 
 unless msrules.is_a?(Array) && msrules.all?(Hash)
   abort 'Unexpected response from Microsoft endpoints API'
 end
 
-rules = msrules.flat_map { |msrule| extract_lsrules(msrule) }
+dests = msrules
+  .sort_by { |msrule| msrule['id'].to_i }
+  .flat_map { |msrule| extract_dests(msrule) }
+
+rules = drop_covered(dests).flat_map { |dest| to_lsrules(dest) }
 
 # Never publish an empty ruleset: subscribers would lose all their rules.
 abort 'No rules generated' if rules.empty?
