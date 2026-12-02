@@ -5,7 +5,7 @@ require 'open-uri'
 require 'securerandom'
 require 'ipaddr'
 
- # Any GUID is okay, but splitting them to separate use cases.
+# Any GUID is okay, but splitting them to separate use cases.
 PULL_GUID = 'f11f029f-a2d4-4b75-92cd-2df8a9549b65'
 DESC_GUID = 'b794baa0-662f-4592-b4f0-46ab3284b612'
 PROCESS = '/Applications/Microsoft Teams.app/Contents/MacOS/MSTeams'
@@ -18,7 +18,12 @@ end
 def ports_to_ranges(ports)
   ports
     .split(',')
-    .map(&:to_i)
+    .flat_map { |port|
+      abort "Bad port: #{port.inspect}" unless port.strip =~ /\A(\d+)(?:-(\d+))?\z/
+      ($1.to_i..($2 || $1).to_i).to_a
+    }
+    .uniq
+    .sort
     .chunk_while { |a, b| a.succ == b }
     .map { |h, *t| [h, t.last].compact.join('-') }
     .join(',')
@@ -60,6 +65,7 @@ def extract_lsrules(msrule)
     case dest_type
     when 'ips'
       next unless ['ips', "#{protocol}Ports"].all? { |k| msrule.key?(k) }
+      next if msrule['ips'].none?
 
       lsrules << lsrule.merge(
         'remote-addresses' => ips_to_ranges(msrule['ips']),
@@ -92,7 +98,16 @@ def extract_lsrules(msrule)
   lsrules
 end
 
+unless msrules.is_a?(Array) && msrules.all?(Hash)
+  abort 'Unexpected response from Microsoft endpoints API'
+end
+
+rules = msrules.flat_map { |msrule| extract_lsrules(msrule) }
+
+# Never publish an empty ruleset: subscribers would lose all their rules.
+abort 'No rules generated' if rules.empty?
+
 puts JSON.pretty_generate \
   description: "Rules based on Microsoft Endpoints at #{endpoint(DESC_GUID)}",
   name:        'Microsoft Teams',
-  rules:       msrules.flat_map { |msrule| extract_lsrules(msrule) }
+  rules:       rules
