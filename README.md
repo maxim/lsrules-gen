@@ -6,7 +6,7 @@ List of generated rule files
 
 ## Microsoft Teams
 
-Microsoft Teams ruleset generated from Microsoft's provided endpoints list. Caveat: after I applied these rules, I still had to deal with a couple of additional endpoints, not sure why, but hopefully this eliminates most of the annoying popups without allowing all outgoing connections. Any "optional" endpoints are allowed to avoid too much noise, and labeled "optional" in rule notes. Rules apply to every executable Microsoft signs inside the Teams app (main app, WebView helpers, background agent, etc.), matched by code signature rather than path, so they survive Teams updates.
+Microsoft Teams ruleset generated from Microsoft's provided endpoints list. Caveat: after I applied these rules, I still had to deal with a couple of additional endpoints, not sure why, but hopefully this eliminates most of the annoying popups without allowing all outgoing connections. Any "optional" endpoints are allowed to avoid too much noise. Rules match Teams by its code signature rather than its path, so they work wherever Teams is installed.
 
 * [Raw gist (for Little Snitch subscription)](https://gist.githubusercontent.com/maxim/885e395b7d6cd2991790c0f3167326ee/raw/msteams.lsrules)
 * [View gist (for checking diffs)](https://gist.github.com/maxim/885e395b7d6cd2991790c0f3167326ee)

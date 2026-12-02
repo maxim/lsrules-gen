@@ -9,25 +9,9 @@ require 'ipaddr'
 PULL_GUID = 'f11f029f-a2d4-4b75-92cd-2df8a9549b65'
 DESC_GUID = 'b794baa0-662f-4592-b4f0-46ab3284b612'
 
-# Every executable Microsoft signs inside the Teams bundle. Little Snitch
-# doesn't document which of them it attributes to MSTeams and which it
-# shows as separate processes, so each gets the full ruleset. Code IDs,
-# unlike paths, keep matching after updates (the WebView helpers' paths
-# embed the Edge version) and when Teams lives outside /Applications.
-TEAM_ID = 'UBF8T346G9'
-PROCESSES = %w[
-  com.microsoft.teams2
-  com.microsoft.teams2.agent
-  com.microsoft.teams2.helper
-  com.microsoft.teams2.modulehost
-  com.microsoft.teams2.notificationcenter
-  com.microsoft.teams2.notificationcenter2
-  com.microsoft.teams2.respawn
-  com.microsoft.teams2.teamsswitcher
-  com.microsoft.teams2.widgetextension
-  com.microsoft.vcxpc
-  msedgewebview2_crashpad_handler
-].map { |id| "identifier.#{TEAM_ID}/#{id}" }
+# Code ID rather than path, so rules match wherever Teams is installed.
+# Little Snitch also applies them to helpers acting on behalf of Teams.
+PROCESS = 'identifier.UBF8T346G9/com.microsoft.teams2'
 
 def endpoint(guid = SecureRandom.uuid)
   'https://endpoints.office.com/endpoints/worldwide' \
@@ -64,6 +48,7 @@ def ips_to_ranges(ip_strings)
       b = range.end.to_s
       a == b ? a : "#{a}-#{b}"
     }
+    .uniq
     .join(',')
 end
 
@@ -86,8 +71,8 @@ def extract_dests(msrule)
   urls = (msrule['urls'] || []).map(&:downcase)
   values_by_kind = {
     'remote-addresses' => msrule['ips'] || [],
-    'remote-hosts'     => get_hosts(urls).sort,
-    'remote-domains'   => get_domains(urls).sort
+    'remote-hosts'     => get_hosts(urls),
+    'remote-domains'   => get_domains(urls)
   }
 
   %w[tcp udp].flat_map { |protocol|
@@ -97,20 +82,13 @@ def extract_dests(msrule)
     values_by_kind.filter_map { |kind, values|
       next if values.empty?
 
-      {
-        msrule:   msrule,
-        kind:     kind,
-        protocol: protocol,
-        ports:    parse_ports(ports),
-        values:   values
-      }
+      { kind: kind, protocol: protocol, ports: parse_ports(ports), values: values }
     }
   }
 end
 
 # Drops hosts and subdomains that a broader domain already allows on the
-# same protocol and ports. A required set only defers to other required
-# sets, so nothing required ends up allowed solely under an optional label.
+# same protocol and ports.
 def drop_covered(dests)
   domain_dests = dests.select { |dest| dest[:kind] == 'remote-domains' }
 
@@ -118,9 +96,7 @@ def drop_covered(dests)
     next dest if dest[:kind] == 'remote-addresses'
 
     covers = domain_dests.select { |cover|
-      cover[:protocol] == dest[:protocol] &&
-        (dest[:ports] - cover[:ports]).empty? &&
-        (cover[:msrule]['required'] || !dest[:msrule]['required'])
+      cover[:protocol] == dest[:protocol] && (dest[:ports] - cover[:ports]).empty?
     }
 
     values = dest[:values].reject { |name|
@@ -136,30 +112,20 @@ def drop_covered(dests)
   }
 end
 
-def notes(msrule)
-  status = msrule['required'] ? 'required' : 'optional'
-  label  = "Microsoft endpoint set #{msrule['id']} " \
-           "(#{msrule['serviceAreaDisplayName']}, #{status})"
-  [label, msrule['notes']].compact.join(': ')
-end
-
-def to_lsrules(dest)
+def to_lsrule(kind, protocol, ports, values)
   remote =
-    if dest[:kind] == 'remote-addresses'
-      ips_to_ranges(dest[:values])
+    if kind == 'remote-addresses'
+      ips_to_ranges(values)
     else
-      dest[:values]
+      values.uniq.sort
     end
 
-  PROCESSES.map { |process|
-    {
-      'action'    => 'allow',
-      'notes'     => notes(dest[:msrule]),
-      'process'   => process,
-      dest[:kind] => remote,
-      'ports'     => format_ports(dest[:ports]),
-      'protocol'  => dest[:protocol]
-    }
+  {
+    'action'   => 'allow',
+    'process'  => PROCESS,
+    kind       => remote,
+    'ports'    => format_ports(ports),
+    'protocol' => protocol
   }
 end
 
@@ -169,11 +135,16 @@ unless msrules.is_a?(Array) && msrules.all?(Hash)
   abort 'Unexpected response from Microsoft endpoints API'
 end
 
-dests = msrules
-  .sort_by { |msrule| msrule['id'].to_i }
-  .flat_map { |msrule| extract_dests(msrule) }
+dests = drop_covered(msrules.flat_map { |msrule| extract_dests(msrule) })
 
-rules = drop_covered(dests).flat_map { |dest| to_lsrules(dest) }
+# One rule per destination kind, protocol, and port list. Sorted so that
+# reordering in Microsoft's feed doesn't change the output.
+rules = dests
+  .group_by { |dest| dest.values_at(:kind, :protocol, :ports) }
+  .sort
+  .map { |(kind, protocol, ports), group|
+    to_lsrule(kind, protocol, ports, group.flat_map { |dest| dest[:values] })
+  }
 
 # Never publish an empty ruleset: subscribers would lose all their rules.
 abort 'No rules generated' if rules.empty?
